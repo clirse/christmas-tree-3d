@@ -270,17 +270,16 @@
       overflow: hidden;
       cursor: pointer;
     }
-    /* 保持 video 始终 opacity:1 防止 iOS/Android 省电冻结解码；隐私模式下由上层不透明 handCanvas 严密遮盖 */
+    /* video 置于底层 160x120 极低透明保活解码源（避免 1-2px 或 z-index:-1 被部分手机浏览器判为隐藏跳过解码） */
     #webcam {
-      position: relative;
-      z-index: 1;
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      transform: scaleX(-1);
-      display: block;
-      opacity: 1;
+      position: fixed;
+      right: 0;
+      bottom: 0;
+      width: 160px;
+      height: 120px;
+      opacity: 0.002;
       pointer-events: none;
+      z-index: 0;
     }
     #handCanvas {
       position: absolute;
@@ -488,7 +487,7 @@
       }
     }
   </script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous" onerror="var s=document.createElement('script');s.src='https://unpkg.com/@mediapipe/hands/hands.js';s.crossOrigin='anonymous';document.head.appendChild(s);"></script>
 </head>
 <body>
   <div id="top-bar">
@@ -540,12 +539,12 @@
       </div>
     </div>
     <div class="cam-stage" id="camStage" title="如画面中断，可点击此处重启摄像头">
-      <video id="webcam" autoplay playsinline webkit-playsinline muted></video>
       <canvas id="handCanvas" width="480" height="360"></canvas>
     </div>
     <div class="cam-meter-wrap"><div id="camMeter"></div></div>
     <div class="cam-status" id="camStatus">正在启动摄像头...</div>
   </div>
+  <video id="webcam" autoplay playsinline webkit-playsinline muted></video>
   <button id="expand-cam-btn">展开摄像头 🎥</button>
 
   <div id="action-dock" role="toolbar" aria-label="快捷形态切换">
@@ -1824,12 +1823,14 @@
     const camStage = document.getElementById('camStage');
     let showCameraVideo = false; // 默认关闭实景画面，只显示捕获的手形（保护隐私不露脸）
     let cameraReady = false;
+    let modelState = 'idle'; // 'idle' | 'loading' | 'ready' | 'error'
+    let latestHandResult = { state: 'NONE', rawState: 'NONE', palmX: 0.5, landmarks: null };
 
     toggleVideoBtn.addEventListener('click', () => {
       showCameraVideo = !showCameraVideo;
       toggleVideoBtn.textContent = showCameraVideo ? '📹 实景' : '🙈 仅手形';
       showToast(showCameraVideo ? '📹 已切换为实景+手形叠加' : '🙈 已切换为隐私纯手形模式（不显示人脸）');
-      drawHandOverlay({ state: recognizer.stableState, rawState: recognizer.stableState, palmX: recognizer.smoothPalmX, landmarks: recognizer.smoothed });
+      drawHandOverlay(latestHandResult);
     });
 
     function updateGuideHighlight(state) {
@@ -1852,8 +1853,17 @@
       const h = handCanvas.height;
       handCtx.clearRect(0, 0, w, h);
 
-      // 纯手形隐私模式：用不透明深冬渐变完全覆盖底层视频（既零露脸又防止手机浏览器冻结隐藏视频）
-      if (!showCameraVideo) {
+      const hasLiveVideo = cameraReady && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0;
+
+      if (showCameraVideo && hasLiveVideo) {
+        // 实景模式：直接由 2D Canvas 绘制镜像视频帧，彻底绕开手机 <video> 合成黑屏 Bug
+        handCtx.save();
+        handCtx.translate(w, 0);
+        handCtx.scale(-1, 1);
+        handCtx.drawImage(videoEl, 0, 0, w, h);
+        handCtx.restore();
+      } else {
+        // 隐私纯手形模式（或视频尚未出帧）：暗夜渐变 + 雷达追踪底纹（绝不露人脸）
         handCtx.save();
         const bgGrad = handCtx.createRadialGradient(w * 0.5, h * 0.45, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
         bgGrad.addColorStop(0, '#0f1f3d');
@@ -1883,19 +1893,32 @@
         handCtx.restore();
       }
 
-      if (!res.landmarks || res.rawState === 'NONE') {
-        // 无手或摄像头未就绪时的提示
-        if (!showCameraVideo || !cameraReady) {
+      if (!res || !res.landmarks || res.rawState === 'NONE') {
+        if (!showCameraVideo || !hasLiveVideo || modelState !== 'ready') {
           handCtx.save();
-          if (!cameraReady && showCameraVideo) {
-            handCtx.fillStyle = 'rgba(4, 10, 22, 0.75)';
-            handCtx.fillRect(0, 0, w, h);
+          if (showCameraVideo && hasLiveVideo && modelState !== 'ready') {
+            handCtx.fillStyle = 'rgba(4, 10, 22, 0.55)';
+            handCtx.fillRect(0, h * 0.38, w, h * 0.24);
           }
-          handCtx.fillStyle = cameraReady ? 'rgba(203, 213, 225, 0.62)' : 'rgba(255, 215, 106, 0.9)';
+          let hintText = '📷 点击此处开启 / 重启摄像头';
+          let hintColor = 'rgba(255, 215, 106, 0.92)';
+          if (cameraReady) {
+            if (modelState === 'loading') {
+              hintText = '⏳ AI 手势模型加载中...';
+              hintColor = 'rgba(103, 232, 249, 0.9)';
+            } else if (modelState === 'error') {
+              hintText = '⚠️ 模型加载失败，点 🔄 重试';
+              hintColor = 'rgba(251, 113, 133, 0.92)';
+            } else if (modelState === 'ready') {
+              hintText = '🖐 请伸出手掌进入画面';
+              hintColor = 'rgba(203, 213, 225, 0.68)';
+            }
+          }
+          handCtx.fillStyle = hintColor;
           handCtx.font = `600 ${Math.round(Math.min(w, h) * 0.068)}px "Segoe UI", "PingFang SC", sans-serif`;
           handCtx.textAlign = 'center';
           handCtx.textBaseline = 'middle';
-          handCtx.fillText(cameraReady ? '🖐 请伸出手掌进入画面' : '📷 点击此处开启 / 重启摄像头', w * 0.5, h * 0.5);
+          handCtx.fillText(hintText, w * 0.5, h * 0.5);
           handCtx.restore();
         }
         return;
@@ -2175,21 +2198,26 @@
     });
 
     // =========================================================================
-    // 11.5 移动端抗断流摄像头管理器（解决二次进入黑屏、相册/切后台断流与硬件占锁）
+    // 11.5 移动端高可靠摄像头 + Canvas 抽帧 + 双 CDN 模型初始化引擎
     // =========================================================================
     const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+    const captureCanvas = document.createElement('canvas');
+    const captureCtx = captureCanvas.getContext('2d', { willReadFrequently: false });
+
     let handsInstance = null;
+    let modelInitPromise = null;
     let activeStream = null;
     let cameraLoopRaf = 0;
     let isStartingCamera = false;
     let isSendingFrame = false;
+    let lastDrawTime = 0;
     let lastSendTime = 0;
-    let lastSendStart = 0;
+    let sendErrorCount = 0;
 
     function isStreamAlive() {
       if (!activeStream) return false;
       const tracks = activeStream.getVideoTracks();
-      return tracks.length > 0 && tracks[0].readyState === 'live' && !tracks[0].muted;
+      return tracks.length > 0 && tracks[0].readyState === 'live';
     }
 
     function stopCameraStream() {
@@ -2199,6 +2227,7 @@
       }
       cameraReady = false;
       isSendingFrame = false;
+      latestHandResult = { state: 'NONE', rawState: 'NONE', palmX: 0.5, landmarks: null };
       if (activeStream) {
         activeStream.getTracks().forEach((t) => {
           try { t.stop(); } catch (_) {}
@@ -2234,93 +2263,155 @@
         } catch (err) {
           lastErr = err;
           if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
-            throw err; // 明确拒绝权限无需重复重试
+            throw err;
           }
         }
       }
       throw lastErr;
     }
 
+    // 显式初始化 MediaPipe Hands 模型（主源 jsdelivr，失败自动切换备用源 unpkg，避免并发重入死锁）
+    async function ensureHandsModelReady(forceRetry = false) {
+      if (modelState === 'ready' && handsInstance && !forceRetry) return true;
+      if (modelInitPromise && !forceRetry) return modelInitPromise;
+
+      modelState = 'loading';
+      camStatus.textContent = '状态：摄像头已通，正在加载 AI 手势模型...';
+      drawHandOverlay(latestHandResult);
+
+      const cdnBases = [
+        'https://cdn.jsdelivr.net/npm/@mediapipe/hands/',
+        'https://unpkg.com/@mediapipe/hands/'
+      ];
+
+      modelInitPromise = (async () => {
+        if (typeof Hands === 'undefined') {
+          throw new Error('HANDS_SCRIPT_MISSING');
+        }
+        let lastErr;
+        for (let idx = 0; idx < cdnBases.length; idx++) {
+          const base = cdnBases[idx];
+          try {
+            if (idx > 0) {
+              camStatus.textContent = '状态：主源较慢，切换备用线路加载模型...';
+            }
+            const inst = new Hands({ locateFile: (f) => `${base}${f}` });
+            inst.setOptions({
+              maxNumHands: 1,
+              modelComplexity: isMobile ? 0 : 1,
+              minDetectionConfidence: 0.65,
+              minTrackingConfidence: 0.6
+            });
+            inst.onResults((results) => {
+              const aspect = (captureCanvas.width && captureCanvas.height)
+                ? (captureCanvas.width / captureCanvas.height)
+                : (4 / 3);
+              const lm = (results.multiHandLandmarks && results.multiHandLandmarks.length)
+                ? results.multiHandLandmarks[0]
+                : null;
+              const res = recognizer.update(lm, aspect);
+              latestHandResult = res;
+              applyGestureResult(res);
+              syncDockUI();
+            });
+            if (typeof inst.initialize === 'function') {
+              await Promise.race([
+                inst.initialize(),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('MODEL_TIMEOUT')), 22000))
+              ]);
+            }
+            handsInstance = inst;
+            modelState = 'ready';
+            sendErrorCount = 0;
+            camDot.className = 'cam-dot online';
+            camStatus.textContent = '状态：追踪已就绪，请伸出手掌';
+            drawHandOverlay(latestHandResult);
+            return true;
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+        modelState = 'error';
+        camStatus.textContent = `状态：模型加载失败(${lastErr?.message || '网络异常'})，点 🔄 重试`;
+        drawHandOverlay(latestHandResult);
+        return false;
+      })().finally(() => {
+        modelInitPromise = null;
+      });
+
+      return modelInitPromise;
+    }
+
     function pumpCameraFrames(now) {
       cameraLoopRaf = requestAnimationFrame(pumpCameraFrames);
-      if (!cameraReady || !handsInstance) return;
-      if (document.hidden) return;
+      if (document.hidden || !cameraReady) return;
 
-      // 看门狗：若极端情况下 WASM 推理卡住超过 4 秒，强制解锁避免永久死锁
-      if (isSendingFrame && (now - lastSendStart) > 4000) {
-        isSendingFrame = false;
+      const hasFrame = videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0;
+      if (hasFrame) {
+        // 动态同步展示画布与视频真实比例
+        if (handCanvas.width !== videoEl.videoWidth || handCanvas.height !== videoEl.videoHeight) {
+          handCanvas.width = videoEl.videoWidth;
+          handCanvas.height = videoEl.videoHeight;
+        }
+        // 约 25-30fps 刷新小窗画面（确保实景视频流畅出画，不卡在推理回调里）
+        if ((now - lastDrawTime) >= 34) {
+          lastDrawTime = now;
+          drawHandOverlay(latestHandResult);
+        }
       }
 
-      const minInterval = isMobile ? 45 : 30; // 移动端 ~22fps 节流，兼顾流畅与不抢 WebGL GPU
-      if (isSendingFrame || (now - lastSendTime) < minInterval) return;
-
-      // 严格守卫：仅当视频真实就绪且宽高有效时才送帧
-      if (videoEl.readyState < 2 || videoEl.videoWidth === 0 || videoEl.videoHeight === 0 || videoEl.paused) {
+      // 仅在模型完全就绪且非并发状态下，通过轻量 2D captureCanvas 抽帧推理（100% 兼容 iOS/Android）
+      const minInferInterval = isMobile ? 55 : 33;
+      if (modelState !== 'ready' || !handsInstance || isSendingFrame || !hasFrame || videoEl.paused) {
         return;
       }
+      if ((now - lastSendTime) < minInferInterval) return;
+
+      // 缩放采样画布（最大边 320px，大幅加速移动端推理并避免视频纹理兼容问题）
+      const maxDim = isMobile ? 320 : 480;
+      const scale = Math.min(1, maxDim / Math.max(videoEl.videoWidth, videoEl.videoHeight));
+      const cw = Math.max(64, Math.round(videoEl.videoWidth * scale));
+      const ch = Math.max(64, Math.round(videoEl.videoHeight * scale));
+      if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
+        captureCanvas.width = cw;
+        captureCanvas.height = ch;
+      }
+      captureCtx.drawImage(videoEl, 0, 0, cw, ch);
 
       isSendingFrame = true;
       lastSendTime = now;
-      lastSendStart = now;
-      handsInstance.send({ image: videoEl })
-        .catch(() => {})
+      handsInstance.send({ image: captureCanvas })
+        .then(() => { sendErrorCount = 0; })
+        .catch((err) => {
+          sendErrorCount++;
+          if (sendErrorCount === 3) {
+            camStatus.textContent = `状态：识别异常(${err?.message || '推帧失败'})，点 🔄 重试`;
+          }
+        })
         .finally(() => { isSendingFrame = false; });
     }
 
     async function startOrRestartCamera(userTriggered = false) {
-      if (typeof Hands === 'undefined') {
-        camStatus.textContent = '状态：手势库加载失败（可用底部按钮/触屏）';
-        drawHandOverlay({ state: 'NONE', rawState: 'NONE', landmarks: null });
-        return;
-      }
       if (isStartingCamera) return;
       isStartingCamera = true;
       camStatus.textContent = '状态：正在连接摄像头...';
 
       try {
-        // 先彻底释放旧轨道并留出短暂硬件释放窗口，杜绝手机端二次开启占锁黑屏
         const hadStream = !!activeStream;
         stopCameraStream();
         if (hadStream || userTriggered) {
           await new Promise((r) => setTimeout(r, 150));
         }
 
-        if (!handsInstance) {
-          handsInstance = new Hands({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
-          handsInstance.setOptions({
-            maxNumHands: 1,
-            modelComplexity: isMobile ? 0 : 1, // 手机端启用轻量高速模型，防止 GPU 争抢卡死
-            minDetectionConfidence: 0.68,
-            minTrackingConfidence: 0.62
-          });
-          handsInstance.onResults((results) => {
-            if (videoEl.videoWidth && videoEl.videoHeight &&
-              (handCanvas.width !== videoEl.videoWidth || handCanvas.height !== videoEl.videoHeight)) {
-              handCanvas.width = videoEl.videoWidth;
-              handCanvas.height = videoEl.videoHeight;
-            }
-            const aspect = (videoEl.videoWidth && videoEl.videoHeight)
-              ? (videoEl.videoWidth / videoEl.videoHeight)
-              : (4 / 3);
-            const lm = (results.multiHandLandmarks && results.multiHandLandmarks.length)
-              ? results.multiHandLandmarks[0]
-              : null;
-            const res = recognizer.update(lm, aspect);
-            applyGestureResult(res);
-            syncDockUI();
-          });
-        }
-
         const stream = await acquireStreamWithFallback();
         activeStream = stream;
 
-        // 监听系统切相册/后台中断轨道，回到前台后自动自愈
         stream.getVideoTracks().forEach((track) => {
           track.addEventListener('ended', () => {
             cameraReady = false;
             camDot.className = 'cam-dot';
-            camStatus.textContent = '状态：摄像头已暂停，点击小窗或 🔄 重连';
-            drawHandOverlay({ state: 'NONE', rawState: 'NONE', landmarks: null });
+            camStatus.textContent = '状态：摄像头已暂停，点小窗或 🔄 重连';
+            drawHandOverlay(latestHandResult);
           });
         });
 
@@ -2330,56 +2421,82 @@
         videoEl.setAttribute('webkit-playsinline', '');
         videoEl.srcObject = stream;
 
+        // 立刻触发播放（不要先 await 长时间元数据等待，防止丢失移动端的用户点击激活上下文）
+        const playPromise = videoEl.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          await playPromise;
+        }
+
+        // 等待视频输出首帧有效宽高（最多等 3 秒）
         await new Promise((resolve) => {
-          if (videoEl.readyState >= 1 && videoEl.videoWidth > 0) return resolve();
-          const onMeta = () => { cleanup(); resolve(); };
-          const timer = setTimeout(() => { cleanup(); resolve(); }, 2500);
+          if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) return resolve();
+          const check = () => {
+            if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+              cleanup();
+              resolve();
+            }
+          };
+          const timer = setTimeout(() => { cleanup(); resolve(); }, 3000);
           const cleanup = () => {
             clearTimeout(timer);
-            videoEl.removeEventListener('loadedmetadata', onMeta);
-            videoEl.removeEventListener('canplay', onMeta);
+            videoEl.removeEventListener('loadedmetadata', check);
+            videoEl.removeEventListener('loadeddata', check);
+            videoEl.removeEventListener('playing', check);
           };
-          videoEl.addEventListener('loadedmetadata', onMeta);
-          videoEl.addEventListener('canplay', onMeta);
+          videoEl.addEventListener('loadedmetadata', check);
+          videoEl.addEventListener('loadeddata', check);
+          videoEl.addEventListener('playing', check);
         });
 
-        await videoEl.play();
-
-        if (videoEl.videoWidth && videoEl.videoHeight) {
+        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
           handCanvas.width = videoEl.videoWidth;
           handCanvas.height = videoEl.videoHeight;
         }
+
         cameraReady = true;
         camDot.className = 'cam-dot online';
-        camStatus.textContent = '状态：已就绪，请伸出手掌';
-        drawHandOverlay({ state: 'NONE', rawState: 'NONE', landmarks: null });
-
         if (!cameraLoopRaf) {
           cameraLoopRaf = requestAnimationFrame(pumpCameraFrames);
         }
+
+        // 摄像头已连通并立刻渲染画面；异步初始化/复用 AI 手势模型
+        if (modelState !== 'ready') {
+          ensureHandsModelReady(userTriggered && modelState === 'error');
+        } else {
+          camStatus.textContent = `状态：追踪已就绪(${videoEl.videoWidth}×${videoEl.videoHeight})，请伸手`;
+        }
+        drawHandOverlay(latestHandResult);
       } catch (err) {
         cameraReady = false;
         camDot.className = 'cam-dot';
-        const denied = err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
-        const needTap = err && err.name === 'NotAllowedError' && !userTriggered;
-        camStatus.textContent = denied
-          ? '状态：摄像头未授权，点击小窗重试或用底部按钮'
-          : (needTap ? '状态：请点击小窗启动摄像头' : '状态：摄像头未就绪，点 🔄 重试');
-        drawHandOverlay({ state: 'NONE', rawState: 'NONE', landmarks: null });
+        const errName = err && err.name ? err.name : (err?.message || '未知错误');
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          camStatus.textContent = '状态：未授予摄像头权限，点小窗重试';
+        } else if (errName === 'NO_MEDIA_DEVICES') {
+          camStatus.textContent = '状态：当前环境不支持摄像头（请用 HTTPS 浏览器）';
+        } else {
+          camStatus.textContent = `状态：启动失败(${errName})，点 🔄 重试`;
+        }
+        drawHandOverlay(latestHandResult);
       } finally {
         isStartingCamera = false;
       }
     }
 
-    // 点击小窗画面或 🔄 按钮随时在用户手势上下文中重启摄像头（100% 突破移动端自动播放限制）
+    // 点击小窗画面或 🔄 按钮随时在用户手势上下文中重启摄像头与失败模型
     restartCamBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (modelState === 'error') {
+        ensureHandsModelReady(true);
+      }
       startOrRestartCamera(true);
       showToast('🔄 正在重新连接摄像头...');
     });
     camStage.addEventListener('click', () => {
       if (!cameraReady || !isStreamAlive() || videoEl.paused) {
         startOrRestartCamera(true);
+      } else if (modelState === 'error') {
+        ensureHandsModelReady(true);
       }
     });
 
