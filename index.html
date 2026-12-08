@@ -1303,11 +1303,12 @@
         const w = aspect > 1 ? maxSide : maxSide * aspect;
         const h = aspect > 1 ? maxSide / aspect : maxSide;
 
-        // 亮度微压至 0.86，确保在 UnrealBloomPass(threshold 0.92) 下清晰锐利不糊光
+        // 亮度微压至 0.86 且关闭雾化，确保在 UnrealBloomPass(threshold 0.92) 下清晰锐利不糊光
         const photoMat = new THREE.MeshBasicMaterial({
           map: tex,
           color: new THREE.Color(0.86, 0.86, 0.86),
-          side: THREE.DoubleSide
+          side: THREE.DoubleSide,
+          fog: false
         });
         const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), photoMat);
 
@@ -1319,7 +1320,7 @@
         const frameH = h + padTop + padBottom;
         const frame = new THREE.Mesh(
           new THREE.PlaneGeometry(frameW, frameH),
-          new THREE.MeshBasicMaterial({ color: 0xcfc9bc, side: THREE.DoubleSide })
+          new THREE.MeshBasicMaterial({ color: 0xcfc9bc, side: THREE.DoubleSide, fog: false })
         );
         frame.position.set(0, (padTop - padBottom) * 0.5, -0.02);
         mesh.add(frame);
@@ -1327,7 +1328,7 @@
         // 顶部小金挂环
         const hook = new THREE.Mesh(
           new THREE.TorusGeometry(0.11, 0.028, 8, 16),
-          new THREE.MeshStandardMaterial({ color: 0xffd76a, metalness: 0.8, roughness: 0.2 })
+          new THREE.MeshStandardMaterial({ color: 0xffd76a, metalness: 0.8, roughness: 0.2, fog: false })
         );
         hook.position.set(0, h * 0.5 + padTop + 0.08, -0.01);
         mesh.add(hook);
@@ -1341,7 +1342,10 @@
 
         mesh.userData = {
           treePos: new THREE.Vector3(Math.cos(angle) * radius, y, Math.sin(angle) * radius),
-          chaosPos: new THREE.Vector3(cx, cy, cz)
+          chaosPos: new THREE.Vector3(cx, cy, cz),
+          frame,
+          hook,
+          isTopLayer: false
         };
         mesh.position.copy(mesh.userData.treePos);
         treeGroup.add(mesh);
@@ -2625,6 +2629,25 @@
     const scaleOne = new THREE.Vector3(1, 1, 1);
     const scaleZoom = new THREE.Vector3(2.65, 2.65, 2.65);
 
+    // 动态切换弹出照片的置顶渲染层（排在透明队列最末尾 + 关闭深度测试，彻底不被任何松针/灯串/星云/雪花遮挡）
+    function setPhotoTopLayer(mesh, onTop) {
+      if (mesh.userData.isTopLayer === onTop) return;
+      mesh.userData.isTopLayer = onTop;
+      const { frame, hook } = mesh.userData;
+      const parts = [
+        { obj: frame, order: 9990 },
+        { obj: hook, order: 9991 },
+        { obj: mesh, order: 9992 }
+      ];
+      parts.forEach(({ obj, order }) => {
+        if (!obj || !obj.material) return;
+        obj.renderOrder = onTop ? order : 0;
+        obj.material.transparent = onTop;
+        obj.material.depthTest = !onTop;
+        obj.material.depthWrite = !onTop;
+      });
+    }
+
     function animate() {
       requestAnimationFrame(animate);
       const t = clock.getElapsedTime();
@@ -2700,12 +2723,17 @@
 
       photoMeshes.forEach((mesh) => {
         if (isPinching && mesh === activePhoto) {
+          setPhotoTopLayer(mesh, true);
           mesh.position.lerp(treeGroup.worldToLocal(frontWorld.clone()), 0.14);
           mesh.scale.lerp(scaleZoom, 0.14);
         } else {
           tmpVec.lerpVectors(mesh.userData.treePos, mesh.userData.chaosPos, easeChaos);
           mesh.position.lerp(tmpVec, 0.09);
           mesh.scale.lerp(scaleOne, 0.11);
+          // 缩回到原尺寸附近再交还正常 3D 深度，避免退场动画半路被粒子截断
+          if (mesh.scale.x < 1.15) {
+            setPhotoTopLayer(mesh, false);
+          }
         }
         mesh.lookAt(camera.position);
       });
