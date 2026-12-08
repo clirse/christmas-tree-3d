@@ -245,28 +245,43 @@
     .cam-dot.online { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
     .cam-dot.pinch { background: var(--gold); box-shadow: 0 0 8px var(--gold); }
     .cam-dot.open { background: var(--ice); box-shadow: 0 0 8px var(--ice); }
+    .cam-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
     .hide-btn {
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.18);
       color: #e2e8f0;
       font-size: 10px;
-      padding: 2px 7px;
+      padding: 2px 6px;
       border-radius: 4px;
       cursor: pointer;
+      transition: all 0.2s;
     }
-    .hide-btn:hover { border-color: #fb7185; color: #fb7185; }
+    .hide-btn:hover { border-color: var(--gold); color: var(--gold); }
+    .hide-btn.danger:hover { border-color: #fb7185; color: #fb7185; }
     .cam-stage {
       position: relative;
       width: 100%;
       height: 172px;
-      background: #020611;
+      background: radial-gradient(circle at 50% 45%, #0e1c36 0%, #050b18 72%, #020611 100%);
+      overflow: hidden;
     }
+    /* 默认隐私纯手形模式：隐藏真实视频人脸，但保持 video 后台解码供 MediaPipe 识别 */
     #webcam {
       width: 100%;
       height: 100%;
       object-fit: cover;
       transform: scaleX(-1);
       display: block;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    #cam-container.show-video #webcam {
+      opacity: 0.78;
     }
     #handCanvas {
       position: absolute;
@@ -430,16 +445,16 @@
         font-size: 12px;
       }
       #cam-container {
-        width: 132px;
+        width: 158px;
         bottom: calc(70px + env(safe-area-inset-bottom, 0px));
         right: 10px;
         border-radius: 10px;
       }
-      #cam-container.collapsed { transform: translateX(160px); }
-      .cam-header { padding: 4px 7px; }
-      .cam-title { font-size: 10px; gap: 4px; }
-      .hide-btn { font-size: 9px; padding: 1px 5px; }
-      .cam-stage { height: 96px; }
+      #cam-container.collapsed { transform: translateX(185px); }
+      .cam-header { padding: 4px 6px; gap: 4px; }
+      .cam-title { font-size: 10px; gap: 4px; white-space: nowrap; }
+      .hide-btn { font-size: 9px; padding: 2px 4px; white-space: nowrap; }
+      .cam-stage { height: 112px; }
       .cam-status { font-size: 10px; padding: 4px 6px; }
       #expand-cam-btn {
         bottom: calc(70px + env(safe-area-inset-bottom, 0px));
@@ -517,8 +532,11 @@
 
   <div id="cam-container">
     <div class="cam-header">
-      <span class="cam-title"><span class="cam-dot" id="camDot"></span>手势识别（含骨架）</span>
-      <button class="hide-btn" id="hideCamBtn">👁 隐藏</button>
+      <span class="cam-title"><span class="cam-dot" id="camDot"></span>手形追踪</span>
+      <div class="cam-actions">
+        <button class="hide-btn" id="toggleVideoBtn" title="切换仅显示手形（隐藏人脸）或实景画面">🙈 仅手形</button>
+        <button class="hide-btn danger" id="hideCamBtn">👁 隐藏</button>
+      </div>
     </div>
     <div class="cam-stage">
       <video id="webcam" autoplay playsinline muted></video>
@@ -1800,6 +1818,16 @@
     const guideFist = document.getElementById('guide-fist');
     const guideOpen = document.getElementById('guide-open');
     const guidePinch = document.getElementById('guide-pinch');
+    const toggleVideoBtn = document.getElementById('toggleVideoBtn');
+    let showCameraVideo = false; // 默认关闭实景画面，只显示捕获的手形（保护隐私不露脸）
+
+    toggleVideoBtn.addEventListener('click', () => {
+      showCameraVideo = !showCameraVideo;
+      camContainer.classList.toggle('show-video', showCameraVideo);
+      toggleVideoBtn.textContent = showCameraVideo ? '📹 实景' : '🙈 仅手形';
+      showToast(showCameraVideo ? '📹 已切换为实景+手形叠加' : '🙈 已切换为隐私纯手形模式（不显示人脸）');
+      drawHandOverlay({ state: recognizer.stableState, rawState: recognizer.stableState, palmX: recognizer.smoothPalmX, landmarks: recognizer.smoothed });
+    });
 
     function updateGuideHighlight(state) {
       guideFist.classList.toggle('active-fist', state === 'FIST');
@@ -1807,74 +1835,181 @@
       guidePinch.classList.toggle('active-pinch', state === 'PINCH');
     }
 
+    const FINGER_CHAINS = [
+      [1, 2, 3, 4],     // 拇指
+      [5, 6, 7, 8],     // 食指
+      [9, 10, 11, 12],  // 中指
+      [13, 14, 15, 16], // 无名指
+      [17, 18, 19, 20]  // 小指
+    ];
+    const PALM_HULL = [0, 1, 2, 5, 9, 13, 17];
+
     function drawHandOverlay(res) {
       const w = handCanvas.width;
       const h = handCanvas.height;
       handCtx.clearRect(0, 0, w, h);
-      if (!res.landmarks || res.rawState === 'NONE') return;
+
+      // 纯手形隐私模式下的柔和暗夜雷达参考底纹
+      if (!showCameraVideo) {
+        handCtx.save();
+        handCtx.strokeStyle = 'rgba(148, 197, 255, 0.11)';
+        handCtx.lineWidth = Math.max(1, w / 480);
+        // 细十字准星
+        handCtx.beginPath();
+        handCtx.moveTo(w * 0.5, 14);
+        handCtx.lineTo(w * 0.5, h - 14);
+        handCtx.moveTo(14, h * 0.5);
+        handCtx.lineTo(w - 14, h * 0.5);
+        handCtx.stroke();
+        // 同心追踪圈
+        const baseR = Math.min(w, h) * 0.34;
+        handCtx.beginPath();
+        handCtx.arc(w * 0.5, h * 0.5, baseR, 0, Math.PI * 2);
+        handCtx.stroke();
+        handCtx.beginPath();
+        handCtx.setLineDash([6, 6]);
+        handCtx.arc(w * 0.5, h * 0.5, baseR * 0.58, 0, Math.PI * 2);
+        handCtx.stroke();
+        handCtx.restore();
+      }
+
+      if (!res.landmarks || res.rawState === 'NONE') {
+        // 无手时的纯手形待机提示
+        if (!showCameraVideo) {
+          handCtx.save();
+          handCtx.fillStyle = 'rgba(203, 213, 225, 0.55)';
+          handCtx.font = `600 ${Math.round(Math.min(w, h) * 0.068)}px "Segoe UI", "PingFang SC", sans-serif`;
+          handCtx.textAlign = 'center';
+          handCtx.textBaseline = 'middle';
+          handCtx.fillText('🖐 请伸出手掌进入画面', w * 0.5, h * 0.5);
+          handCtx.restore();
+        }
+        return;
+      }
 
       const lm = res.landmarks;
-      const colorMap = {
-        FIST: '#34d399',
-        OPEN: '#67e8f9',
-        PINCH: '#ffd76a',
-        NEUTRAL: '#94a3b8'
-      };
-      const strokeCol = colorMap[res.state] || '#94a3b8';
+      const px = (i) => (1 - lm[i].x) * w;
+      const py = (i) => lm[i].y * h;
 
-      // 骨架连线（镜像对齐）
-      handCtx.lineWidth = 3;
-      handCtx.strokeStyle = strokeCol;
+      const themeMap = {
+        FIST:    { main: '#34d399', fill: 'rgba(52, 211, 153, 0.28)', glow: 'rgba(52, 211, 153, 0.65)' },
+        OPEN:    { main: '#67e8f9', fill: 'rgba(103, 232, 249, 0.26)', glow: 'rgba(103, 232, 249, 0.65)' },
+        PINCH:   { main: '#ffd76a', fill: 'rgba(255, 215, 106, 0.28)', glow: 'rgba(255, 215, 106, 0.72)' },
+        NEUTRAL: { main: '#93c5fd', fill: 'rgba(147, 197, 253, 0.22)', glow: 'rgba(147, 197, 253, 0.55)' }
+      };
+      const theme = themeMap[res.state] || themeMap.NEUTRAL;
+
+      // 按当前手掌像素尺度自适应轮廓粗细（远近皆自然比例）
+      const palmPx = Math.max(24, Math.hypot(px(0) - px(9), py(0) - py(9)));
+
+      handCtx.save();
+      handCtx.lineCap = 'round';
+      handCtx.lineJoin = 'round';
+
+      // 1. 立体全息手形剪影（掌心多边形 + 渐细发光手指轮廓，视觉直观且不露人脸）
+      handCtx.shadowColor = theme.glow;
+      handCtx.shadowBlur = Math.max(8, palmPx * 0.16);
+      handCtx.fillStyle = theme.fill;
+      handCtx.strokeStyle = theme.fill;
+      handCtx.lineWidth = Math.max(8, palmPx * 0.18);
+
+      handCtx.beginPath();
+      PALM_HULL.forEach((idx, k) => {
+        if (k === 0) handCtx.moveTo(px(idx), py(idx));
+        else handCtx.lineTo(px(idx), py(idx));
+      });
+      handCtx.closePath();
+      handCtx.fill();
+      handCtx.stroke();
+
+      // 五指立体剪影（逐节渐细，贴近真实手形）
+      for (const chain of FINGER_CHAINS) {
+        for (let s = 0; s < chain.length - 1; s++) {
+          const widthFactor = s === 0 ? 0.21 : (s === 1 ? 0.175 : 0.14);
+          handCtx.beginPath();
+          handCtx.moveTo(px(chain[s]), py(chain[s]));
+          handCtx.lineTo(px(chain[s + 1]), py(chain[s + 1]));
+          handCtx.strokeStyle = theme.fill;
+          handCtx.lineWidth = Math.max(6, palmPx * widthFactor);
+          handCtx.stroke();
+        }
+      }
+
+      // 2. 清晰手部骨架连线
+      handCtx.shadowBlur = 6;
+      handCtx.lineWidth = Math.max(2.2, palmPx * 0.032);
+      handCtx.strokeStyle = theme.main;
       handCtx.beginPath();
       for (const [a, b] of HAND_CONNECTIONS) {
-        handCtx.moveTo((1 - lm[a].x) * w, lm[a].y * h);
-        handCtx.lineTo((1 - lm[b].x) * w, lm[b].y * h);
+        handCtx.moveTo(px(a), py(a));
+        handCtx.lineTo(px(b), py(b));
       }
       handCtx.stroke();
 
-      // 21 关节点
+      // 3. 21 关节点（指尖白色高亮光核）
+      handCtx.shadowBlur = 8;
       for (let i = 0; i < 21; i++) {
-        const x = (1 - lm[i].x) * w;
-        const y = lm[i].y * h;
         const isTip = i === 4 || i === 8 || i === 12 || i === 16 || i === 20;
+        const r = isTip ? Math.max(4.5, palmPx * 0.055) : Math.max(2.5, palmPx * 0.032);
         handCtx.beginPath();
-        handCtx.arc(x, y, isTip ? 5.5 : 3.2, 0, Math.PI * 2);
-        handCtx.fillStyle = isTip ? '#ffffff' : strokeCol;
+        handCtx.arc(px(i), py(i), r, 0, Math.PI * 2);
+        handCtx.fillStyle = isTip ? '#ffffff' : theme.main;
         handCtx.fill();
       }
 
-      // 捏合高亮圆环（连接拇指尖 4 与食指尖 8）
+      // 4. 手势专属反馈特效
       if (res.state === 'PINCH' || res.rawState === 'PINCH') {
-        const mx = (1 - (lm[4].x + lm[8].x) * 0.5) * w;
-        const my = ((lm[4].y + lm[8].y) * 0.5) * h;
+        const mx = (px(4) + px(8)) * 0.5;
+        const my = (py(4) + py(8)) * 0.5;
+        const ringR = Math.max(14, palmPx * 0.2);
         handCtx.beginPath();
-        handCtx.arc(mx, my, 18, 0, Math.PI * 2);
+        handCtx.arc(mx, my, ringR, 0, Math.PI * 2);
         handCtx.strokeStyle = '#ffd76a';
         handCtx.lineWidth = 4;
         handCtx.stroke();
-      }
-
-      // 张掌旋转指示方向条
-      if (res.state === 'OPEN') {
-        const px = res.palmX * w;
-        const py = lm[9].y * h;
+        handCtx.beginPath();
+        handCtx.arc(mx, my, ringR * 1.45, 0, Math.PI * 2);
+        handCtx.strokeStyle = 'rgba(255, 215, 106, 0.42)';
+        handCtx.lineWidth = 2;
+        handCtx.stroke();
+      } else if (res.state === 'FIST') {
+        const cx = (px(0) + px(9)) * 0.5;
+        const cy = (py(0) + py(9)) * 0.5;
+        handCtx.beginPath();
+        handCtx.arc(cx, cy, Math.max(18, palmPx * 0.42), 0, Math.PI * 2);
+        handCtx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+        handCtx.lineWidth = 3;
+        handCtx.stroke();
+      } else if (res.state === 'OPEN') {
+        const palmXPos = res.palmX * w;
+        const palmYPos = py(9);
         const offset = res.palmX - 0.5;
+        // 底部旋转方向仪表条
+        handCtx.beginPath();
+        handCtx.moveTo(w * 0.15, h - 22);
+        handCtx.lineTo(w * 0.85, h - 22);
+        handCtx.strokeStyle = 'rgba(103, 232, 249, 0.2)';
+        handCtx.lineWidth = 5;
+        handCtx.stroke();
         if (Math.abs(offset) > 0.08) {
           handCtx.beginPath();
           handCtx.moveTo(w * 0.5, h - 22);
-          handCtx.lineTo(px, h - 22);
+          handCtx.lineTo(palmXPos, h - 22);
           handCtx.strokeStyle = '#67e8f9';
-          handCtx.lineWidth = 5;
-          handCtx.lineCap = 'round';
+          handCtx.lineWidth = 6;
           handCtx.stroke();
         }
         handCtx.beginPath();
-        handCtx.arc(px, py, 10, 0, Math.PI * 2);
-        handCtx.strokeStyle = 'rgba(103, 232, 249, 0.8)';
+        handCtx.arc(palmXPos, palmYPos, Math.max(10, palmPx * 0.14), 0, Math.PI * 2);
+        handCtx.strokeStyle = 'rgba(103, 232, 249, 0.85)';
         handCtx.lineWidth = 2.5;
         handCtx.stroke();
       }
+      handCtx.restore();
     }
+
+    // 初始绘制优雅的纯手形待机追踪画布
+    drawHandOverlay({ state: 'NONE', rawState: 'NONE', landmarks: null });
 
     // 交互状态变量
     let targetChaos = 0;
